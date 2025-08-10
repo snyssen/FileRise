@@ -1,68 +1,57 @@
 # syntax=docker/dockerfile:1.4
 
 #############################
-# Source Stage – copy your FileRise app
-#############################
-FROM ubuntu:24.04 AS appsource
-RUN apt-get update && \
-    apt-get install -y --no-install-recommends ca-certificates && \
-    rm -rf /var/lib/apt/lists/*  # clean up apt cache
-
-RUN mkdir -p /var/www && rm -f /var/www/html/index.html
-COPY . /var/www
-
-#############################
 # Composer Stage – install PHP dependencies
 #############################
 FROM composer:2 AS composer
 WORKDIR /app
-COPY --from=appsource /var/www/composer.json /var/www/composer.lock ./
+COPY composer.json composer.lock ./
 RUN composer install --no-dev --optimize-autoloader  # production-ready autoloader
+
 
 #############################
 # Final Stage – runtime image
 #############################
-FROM ubuntu:24.04
+FROM ghcr.io/linuxserver/baseimage-alpine-nginx:3.22
+# See: https://github.com/linuxserver/docker-baseimage-alpine-nginx/blob/3.22/Dockerfile
+# All PHP pre-requisites are already handled
+
 LABEL by=error311
-
-ENV DEBIAN_FRONTEND=noninteractive \
-    HOME=/root \
-    LC_ALL=C.UTF-8 LANG=en_US.UTF-8 LANGUAGE=en_US.UTF-8 TERM=xterm \
-    UPLOAD_MAX_FILESIZE=5G POST_MAX_SIZE=5G TOTAL_UPLOAD_SIZE=5G \
-    PERSISTENT_TOKENS_KEY=default_please_change_this_key \
-    PUID=99 PGID=100
-
-# Install Apache, PHP, and required extensions
-RUN apt-get update && \
-    apt-get upgrade -y && \
-    apt-get install -y --no-install-recommends \
-      apache2 php php-json php-curl php-zip php-mbstring php-gd php-xml \
-      ca-certificates curl git openssl && \
-    apt-get clean && rm -rf /var/lib/apt/lists/*  # slim down image
-
-# Remap www-data to the PUID/PGID provided for safe bind mounts
-RUN set -eux; \
-    if [ "$(id -u www-data)" != "${PUID}" ]; then usermod -u "${PUID}" www-data; fi; \
-    if [ "$(id -g www-data)" != "${PGID}" ]; then groupmod -g "${PGID}" www-data 2>/dev/null || true; fi; \
-    usermod -g "${PGID}" www-data
+ENV UPLOAD_MAX_FILESIZE=5G POST_MAX_SIZE=5G TOTAL_UPLOAD_SIZE=5G \
+  PERSISTENT_TOKENS_KEY=default_please_change_this_key \
+  PUID=99 PGID=100
 
 # Copy config, code, and vendor
-COPY custom-php.ini /etc/php/8.3/apache2/conf.d/99-app-tuning.ini
-COPY --from=appsource /var/www /var/www
-COPY --from=composer /app/vendor /var/www/vendor
+COPY custom-php.ini /defaults/user.ini
+COPY . /app/www
+COPY --from=composer /app/vendor /app/www/vendor
 
-# ── ensure config/ is writable by www-data so sed -i can work ──
-RUN mkdir -p /var/www/config \
-    && chown -R www-data:www-data /var/www/config \
-    && chmod 750 /var/www/config
+RUN echo "**** configure php ****" && \
+  sed -i "s#;error_log = log/php84/error.log.*#error_log = /config/log/php/error.log#g" \
+  /etc/php84/php-fpm.conf && \
+  sed -i "s#user = nobody.*#user = abc#g" \
+  /etc/php84/php-fpm.d/www.conf && \
+  sed -i "s#group = nobody.*#group = abc#g" \
+  /etc/php84/php-fpm.d/www.conf
+
+
+
+#########################################################################################################
+
+
+
+# ── ensure config/ is writable by abc so sed -i can work ──
+RUN mkdir -p /app/www/config \
+  && chown -R abc:abc /app/www/config \
+  && chmod 750 /app/www/config
 
 # Secure permissions: code read-only, only data dirs writable
-RUN chown -R root:www-data /var/www && \
-    find /var/www -type d -exec chmod 755 {} \; && \
-    find /var/www -type f -exec chmod 644 {} \; && \
-    mkdir -p /var/www/public/uploads /var/www/users /var/www/metadata && \
-    chown -R www-data:www-data /var/www/public/uploads /var/www/users /var/www/metadata && \
-    chmod -R 775 /var/www/public/uploads /var/www/users /var/www/metadata  # writable upload areas
+RUN chown -R root:abc /app/www && \
+  find /app/www -type d -exec chmod 755 {} \; && \
+  find /app/www -type f -exec chmod 644 {} \; && \
+  mkdir -p /app/www/public/uploads /app/www/users /app/www/metadata && \
+  chown -R abc:abc /app/www/public/uploads /app/www/users /app/www/metadata && \
+  chmod -R 775 /app/www/public/uploads /app/www/users /app/www/metadata  # writable upload areas
 
 # Apache site configuration
 RUN cat <<'EOF' > /etc/apache2/sites-available/000-default.conf
@@ -75,7 +64,7 @@ RUN cat <<'EOF' > /etc/apache2/sites-available/000-default.conf
     Timeout 60
 
     ServerAdmin webmaster@localhost
-    DocumentRoot /var/www/public
+    DocumentRoot /app/www/public
 
     # Security headers for all responses
     <IfModule mod_headers.c>
@@ -101,8 +90,8 @@ RUN cat <<'EOF' > /etc/apache2/sites-available/000-default.conf
     </IfModule>
 
     # Protect uploads directory
-    Alias /uploads/ /var/www/uploads/
-    <Directory "/var/www/uploads/">
+    Alias /uploads/ /app/www/uploads/
+    <Directory "/app/www/uploads/">
         Options -Indexes
         AllowOverride None
         <IfModule mod_php7.c>
@@ -115,7 +104,7 @@ RUN cat <<'EOF' > /etc/apache2/sites-available/000-default.conf
     </Directory>
 
     # Public directory
-    <Directory "/var/www/public">
+    <Directory "/app/www/public">
         AllowOverride All
         Require all granted
         DirectoryIndex index.html index.php
@@ -130,8 +119,8 @@ RUN cat <<'EOF' > /etc/apache2/sites-available/000-default.conf
     Header always set Content-Security-Policy "default-src 'self'; script-src 'self' https://cdn.redoc.ly; style-src 'self' 'unsafe-inline'; worker-src 'self' https://cdn.redoc.ly blob:; connect-src 'self'; img-src 'self' data: blob:; frame-ancestors 'self'; base-uri 'self'; form-action 'self';"
     </Files>
 
-    ErrorLog /var/www/metadata/log/error.log
-    CustomLog /var/www/metadata/log/access.log combined
+    ErrorLog /app/www/metadata/log/error.log
+    CustomLog /app/www/metadata/log/access.log combined
 </VirtualHost>
 EOF
 
